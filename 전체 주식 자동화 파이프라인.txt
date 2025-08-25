@@ -1,0 +1,647 @@
+﻿아래는 전체 주식 자동화 파이프라인을 “단계별 · 모듈별 · 모델별 · 통합(앙상블)”로 아주 자세하게 풀어 쓴 설계 문서입니다.이 문서를 그대로 따라가며 각 모듈을 하나씩 스크립트(.py)로 구현하면 전체 자동화 시스템이 완성됩니다. 각 섹션에 권장 함수(시그니처), 입/출력 형식, 파일명 예시, 주의사항을 포함했습니다.
+
+
+📌 전체 개요 (한 문장 요약)
+
+입력(종목 리스트 + 외부 데이터) → 수집 → 전처리 → 피처 엔지니어링 → 라벨링 → 변동성 모델(GARCH 등) + ML(분류·퀀타일) + DL(옵션) 학습 → 앙상블/메타스코어 → 백테스트 → Gemini(LLM) 보고서화 → 출력(파일/구글드라이브/알림).중간 결과(원시/가공/모델/예측 등) 전부 파일/DB로 저장하여 재현성·속도·모니터링 확보.
+
+
+📁 권장 폴더 구조 (프로젝트 루트)
+project/
+├─ data/
+│   ├─ raw/                      # 원시 (OHLCV) CSV/Parquet: data/raw/005930.parquet
+│   ├─ processed/                # 가공된 피처: data/processed/005930_features.parquet
+│   └─ macro/                    # 거시/지표 시계열
+├─ models/
+│   ├─ ml/                       # LightGBM/GBM 모델 파일 (joblib/pickle)
+│   ├─ dl/                       # 딥러닝 체크포인트
+│   └─ meta/                     # 메타/스태킹 모델
+├─ outputs/
+│   ├─ reports/                  # outputs/reports/report_YYYY-MM-DD.md / .json / .pdf
+│   ├─ tables/                   # 종목별 요약 CSVs
+│   └─ logs/
+├─ src/
+│   ├─ fetcher.py
+│   ├─ macro_fetcher.py
+│   ├─ news_fetcher.py
+│   ├─ cleaner.py
+│   ├─ features.py
+│   ├─ labels.py
+│   ├─ volatility.py
+│   ├─ dataset.py
+│   ├─ models/
+│   │   ├─ train_ml.py
+│   │   ├─ train_dl.py
+│   │   └─ train_meta.py
+│   ├─ inference.py
+│   ├─ backtest.py
+│   ├─ gemini_client.py
+│   ├─ reporter.py
+│   ├─ gdrive.py
+│   ├─ notifier.py
+│   └─ orchestrator.py
+├─ requirements.txt
+├─ Dockerfile
+└─ config/.env
+
+
+
+1) config (환경/비밀 키 관리)
+
+역할: API 키·경로·기본 파라미터 중앙 관리파일:config/.env (Git 제외)권장 항목:
+GEMINI_API_KEY=...
+GOOGLE_SERVICE_ACCOUNT_JSON=/path/to/sa.json
+YF_CACHE_DIR=./cache
+TELEGRAM_BOT_TOKEN=...
+TELEGRAM_CHAT_ID=...
+DATA_ROOT=./data
+OUTPUT_ROOT=./outputs
+TZ=Asia/Seoul
+
+
+주의: 키는 절대 Git에 커밋 금지. 권한 최소화.
+
+
+2) fetcher.py — 시세 & 수급 수집
+역할: 종목 리스트를 받아서 3년(또는 사용자가 지정한 기간) OHLCV를 받아 저장권장 라이브러리:yfinance (간편), 증권사 API(키움) 가능주요 함수 시그니처:
+def fetch_price_history(ticker: str, period: str = "3y", interval: str = "1d") -> pd.DataFrame
+def save_raw(df: pd.DataFrame, ticker: str, path_root: str)
+
+
+입력: 종목코드 리스트 (e.g. ["005930.KS","000660.KS"])출력/파일:data/raw/{ticker}.parquet (columns: Date, Open, High, Low, Close, Volume, Adj Close if available)주의사항:
+• 
+• auto_adjust=True 옵션 사용하면 배당/스플릿 보정된 Close를 얻음(권장).
+• API rate limit: 재시도(backoff) 및 캐시 로직 필요.
+• 거래정지/거래소별 코드 표준(KS/KQ) 통일.
+
+
+3) macro_fetcher.py — 거시 지표 수집
+역할: USDKRW, WTI, 금리(US 2Y/10Y), VIX, 주요 지수(US:NDAQ/ S&P) 등 수집입력/출력: 함수 fetch_macro(start, end) -> pd.DataFrame, 저장 data/macro/{YYYYMMDD}_macro.parquet주의사항: 거시 데이터 빈도(일봉 vs 주봉) 정리 및 결측 처리.
+
+
+4) news_fetcher.py — 뉴스 + NLP (요약/감성)
+
+역할: 종목별/시장뉴스 수집 → 전처리 → 감성(점수)·토픽·요약 생성라이브러리:newscatcher, requests, newspaper3k, 또는 유료 News API. NLP: transformers/Gemini for summarization.주요 함수:
+def fetch_news_for_ticker(ticker: str, days:int=7) -> List[Dict]
+def sentiment_score(text: str) -> float   # -1..+1
+def save_news_summary(ticker, summary_json_path)
+
+
+출력:data/news/{ticker}_news.json, summary with score, headline, date.주의사항: 저작권/스크래핑 TOS 확인. LLM 호출량 주의(비용).
+
+
+5) cleaner.py — 데이터 정제
+
+역할: 결측치 처리, 이상치(거래량 급등 등) 표기, 일관된 인덱스 재정렬함수:
+def clean_price_df(df: pd.DataFrame) -> pd.DataFrame
+
+
+입/출력: raw DataFrame → cleaned DataFrame → 저장 data/processed/{ticker}_cleaned.parquet주의사항: 결측치 처리 방식(앞 채우기/제거) 기록, 거래 정지 기간 표기.
+
+
+6) features.py — 기술적 지표 생성
+
+역할: 요구한 모든 지표(이동평균 5/10/20/30/60/120/240, RSI14, OBV, Envelope, MACD, Bollinger, ATR, RV 등) 계산권장 함수 시그니처:
+def add_technical_indicators(df: pd.DataFrame) -> pd.DataFrame
+# e.g. df['MA5'] = df['Close'].rolling(5).mean()
+
+
+대표 지표 계산 상세(권장 컬럼 명):
+• MA5, MA10, MA20, MA30, MA60, MA120, MA240
+• RSI14 (0~100)
+• MACD, MACD_signal, MACD_hist
+• OBV, OBV_z (z-score)
+• Envelope_upper, Envelope_lower (예: MA20 ± 2%)
+• BB_pos (Bollinger band position -1..1)
+• ATR14 또는 proxy
+• RV_5, RV_22 (realized volatility)
+• VWAP (if intraday available)입/출력: cleaned df → df with features → 저장 data/processed/{ticker}_features.parquet주의사항:
+• 
+• 롤링 지표 때문에 앞부분 NaN 발생 → 학습/예측 전 dropna() 정책 명확화
+• 스케일링/정규화는 dataset 모듈에서 처리.
+
+
+7) labels.py — 라벨 생성 (트리플-배리어 등)
+역할: 지도학습을 위한 라벨링: 방향(label_up), spike(label_spike), target_return 등권장 함수:
+def create_labels(df: pd.DataFrame, horizon: int = 5, spike_thres: float = 0.08) -> pd.DataFrame
+
+
+산출물 (컬럼):
+• target_ret_h (h 일 후 실제 return)
+• label_up_h (1 if target_ret_h > 0 else 0)
+• label_spike_h (1 if max_future_return >= spike_thres else 0)주의사항:
+• 
+• 데이터 누수(lookahead) 방지: forward-looking 정보 절대 사용 금지
+• 트리플-배리어 적용 시 타임 배리어(최대 보유 기간) 처리 필요
+
+
+8) volatility.py — 변동성(리스크) 모델
+역할: GARCH(1,1)/EGARCH/GJR or HAR-RV로 σ(다음단계 변동성) 예측권장 함수:
+def estimate_next_sigma(returns: pd.Series) -> float
+
+
+라이브러리:arch 권장. Fallback: rolling std (20일).출력: float (daily sigma) → 저장 가능: data/processed/{ticker}_sigma.json주의사항: arch 설치 오류 대비 fallback 구현, σ의 단위(일별 vs 연율) 표준화.
+
+
+9) dataset.py — 학습/평가용 데이터셋 구성
+
+역할: 피처·라벨 결합, 훈련/검증/테스트 분할(시계열 전용), PurgedKFold/embargo 구현, 스케일러 저장(pickle)주요 함수:
+def build_train_val_test(df: pd.DataFrame, features: List[str], label: str, train_span, val_span, test_span) -> (X_tr, y_tr, X_va, y_va, X_te, y_te)
+def save_dataset_parquet(df: pd.DataFrame, path: str)
+
+
+파일:data/datasets/{ticker}_dataset.parquet주의사항: Purged K-Fold, Embargo 꼭 적용(이벤트 라벨 겹침 차단). 스케일러(예: StandardScaler)도 날짜별로 fit/transform을 엄격히 분리.
+
+
+10) models/train_ml.py — LightGBM / GBM / quantile
+
+역할: 방향(분류)과 수익률 분포(퀀타일) 모델 학습 + 저장권장 모델 구성:
+• 
+• Direction (prob_up): LightGBM binary classification (objective=binary)
+• Quantiles (q05,q50,q95): LightGBM or sklearn GradientBoostingRegressor with loss='quantile' (alpha=0.05/0.5/0.95)함수:
+def train_direction_lgbm(X_tr, y_tr, X_va, y_va, params) -> model
+def train_quantile_regressors(X_tr, r_tr) -> (q05_model, q50_model, q95_model)
+def save_model(model, path: str)
+
+
+모델 파일:models/ml/{ticker}_direction_lgb_v1.txt (LightGBM save) / models/ml/{ticker}_q05.pkl (pickle)평가지표: AUC, Logloss, PinballLoss, CRPS(optional)주의사항: early_stopping, feature importance 저장, hyperparam tuning(Optuna 등) 권장.
+
+
+11) models/train_dl.py — TFT / LSTM / N-BEATS (옵션)
+
+역할: 멀티호라이즌/멀티피처 딥러닝 모델 — 복잡한 시계열 패턴 포착권장 라이브러리:pytorch, pytorch-lightning, pytorch-forecasting(TFT)함수 시그니처 예:
+def train_tft(train_ds, val_ds, params) -> model_checkpoint_path
+
+
+출력:models/dl/tft_{ver}.pth주의사항: 데이터 준비(encoder/decoder windows), 많은 연산 자원(GPU) 필요, 재현성(시드) 관리.
+
+
+12) models/train_meta.py — 메타 모델(스태킹)
+
+역할: 1단계 모델(확률·퀀타일·σ·수급 등) 출력을 입력으로 하는 메타(로지스틱/ElasticNet) 모델 학습함수:
+def train_meta_stack(meta_features: np.ndarray, labels: np.ndarray) -> meta_model
+
+
+메타 입력 예:[prob_up, q50, q95, sigma, obv_slope, foreign_flow_5d, tech_score]출력:models/meta/meta_v1.pkl주의사항: 스태킹시 시간 누수 주의 — 메타 모델은 OOF(Out-of-fold) 예측으로 학습.
+
+
+13) inference.py — 오늘(실시간) 예측 파이프라인
+
+역할: 최신 데이터 행만으로 모델 로드 → 예측( prob_up, q05,q50,q95, sigma ) → meta_score 계산 → bucket 분류함수:
+def infer_for_ticker(ticker: str, models_paths: Dict, latest_df_row: pd.Series) -> Dict
+
+
+출력: per-ticker dict:
+{
+  "symbol":"005930", "name":"삼성전자",
+  "pred":{"prob_up":0.68,"q05":-0.01,"q50":0.02,"q95":0.08},
+  "sigma":0.022,
+  "meta_score":0.75,
+  "bucket":"급등 예상"
+}
+
+파일: 임시 저장 outputs/inference/{date}_{ticker}.json주의사항: 모델 버전명 포함, 스케일러/피처 순서 일치 확인.
+
+
+14) ensemble.py / meta_score — 통합 점수 & 선별
+
+역할: 각 종목의 ML/DL/GARCH/수급/심리 결과를 하나의 Meta Score로 결합해 Top3 및 태그(급등/세력매집/일반) 결정권장 공식(예시):
+score_raw = w1*prob_up + w2*standardize(q50) + w3*(1/ (sigma + eps)) + w4*sentiment_score + w5*tech_score
+meta_score = tanh(score_raw)  # 안정화
+
+
+함수:
+def compute_meta_score(pred_dict) -> float
+def classify_bucket(pred_dict) -> str
+
+출력:per_ticker['meta_score'] 포함, outputs/summary_sorted_by_meta.csv주의사항: 가중치는 백테스트로 튜닝, 정권(Risk-off) 시 가중치 변경 필요.
+
+
+15) backtest.py — 전략 시뮬레이션
+
+역할: 예측을 신호로 전환(엔트리·익절·손절 규칙) → 시뮬레이션(거래비용/슬리피지 포함) → 성과지표 출력함수:
+def backtest_signals(price_df, signals_df, fee_bp=0.0005, slippage=0.0005) -> Dict[metrics]
+
+
+출력:outputs/backtest/{strategy_name}_{date_range}.csv, summary_metrics.json주의사항: 체결 시점 가정(다음 장 시가 등), 거래비용 민감도 테스트 필수.
+
+
+16) reporter.py — JSON → Markdown/PDF 리포트 및 로컬저장
+
+역할:to_json_report()로 스키마 메시지 생성 → LLM(Gemini) 호출 → 리포트 완성 → 저장(마크다운/JSON/PDF)주요 함수:
+def to_json_report(market: str, per_ticker: Dict) -> Dict
+def to_markdown(report_json: Dict) -> str
+def to_pdf(md_path: str, pdf_path: str) -> None  # optional, using weasyprint or pandoc
+
+
+입/출력 파일:outputs/reports/report_{YYYY-MM-DD}.json/.md/.pdf주의사항: LLM 응답은 반드시 JSON 유효성 검사(스키마 검증) 후 사용.
+
+
+17) gemini_client.py — LLM 연동 (Gemini 2.5 Pro)
+
+역할: 모델에 '역할'을 부여하고, INPUT_DATA → OUTPUT_SCHEMA 엄격히 명시하여 JSON만 받음프롬프트 패턴(권장):
+You are a senior sell-side analyst & risk manager.
+INPUT_DATA: {...}  # per-ticker features + ml predictions + macro + news_sentiment
+OUTPUT_SCHEMA: {...} # exact JSON keys & types
+Instructions:
+- Output JSON only, no commentary.
+- Use concise reasoning sentences (1-2).
+
+
+함수:
+def call_gemini(prompt: str, api_key: str) -> str
+def extract_json_from_response(resp_text: str) -> Dict
+
+주의사항: 응답이 JSON이 아닐 경우 추출 & 재시도 로직, 비용(토큰) 관리, 길이가 긴 데이터는 요약해서 전달.
+
+
+18) gdrive.py / sheets — 구글 드라이브 & 스프레드시트 업로드
+역할: 결과 파일(리포트 JSON/MD/PDF, 종목별 CSV/Parquet) 구글드라이브에 폴더 생성/업로드하고 스프레드시트에 행 추가권장 라이브러리:google-api-python-client, gspread with service account함수:
+def create_folder_if_not_exists(name: str) -> folder_id
+def upload_file_to_drive(folder_id: str, file_path: str) -> file_id
+def append_rows_to_sheet(sheet_id: str, rows: List[List]) -> None
+
+
+주의사항: 권한 설정, 파일 overwrite 정책, API quota.
+
+
+19) notifier.py — 알림(텔레그램/슬랙)
+역할: Top3 요약 알림, 리포트 링크 전송, 오류 알림함수:
+def send_telegram_message(token:str, chat_id:str, text: str) -> bool
+def send_slack_message(webhook_url: str, text: str) -> bool
+
+
+주의사항: 민감정보 노출 주의, 전송 빈도 제한.
+
+
+20) orchestrator.py — 전체 워크플로우 실행기
+역할: 위 모듈을 순서대로 실행, 체크포인트 저장, 오류 복구(try/except), 로그 기록, 날짜 기반 폴더 생성권장 기능:
+• 
+• --tickers 인자, --date (백테스트용), --force-refresh 옵션
+• 단계별 checkpoint 파일(예: .ok), 누락시 재시작 지점부터 실행예시 흐름:
+1. 
+2. create output folder outputs/YYYY-MM-DD/
+3. fetch raw (skip if exists unless force)
+4. clean → features → labels (save)
+5. train or load models (based on mode)
+6. inference → meta scoring
+7. backtest (optional)
+8. report generation (LLM) → save
+9. upload to gdrive + notify주의사항: 장시간 작업시 timeout/메모리 고려, 병렬화는 I/O bound 모듈(다운로드)만.
+
+
+21) utils — 공통 유틸
+• 
+• io.py : 안전한 파일 쓰기/읽기(atomic write), 날짜별 폴더 생성
+• logging.py: 로그포맷(ISO date, level, module)
+• schema_validator.py: JSON 스키마 검증(예: jsonschema 사용)
+
+
+22) 저장(Archive) 전략
+• 단기(30일): 원시 + 처리 + 리포트 (빠른 접근)
+• 중기(1년): 모델 아티팩트 및 feature snapshots
+• 장기(영구): 요약 리포트 + 핵심 성능 메트릭
+• 스토리지: 로컬 디스크/네트워크 드라이브 또는 S3 호환 스토리지 권장
+파일 네이밍 규칙 예:
+• data/raw/005930_2025-08-22.parquet
+• data/processed/005930_features_2025-08-22.parquet
+• models/ml/005930_direction_v1.pkl
+• outputs/reports/report_2025-08-22.json
+
+
+23) 검증·배포·운영 (운영 팁)
+• 단위 테스트: 각 모듈 함수 입력/출력 테스트 (pytest)
+• CI: GitHub Actions로 lint + unit tests 실행
+• 컨테이너화: Dockerfile에 requirements 고정 → reproducible
+• 스케줄링: cron(간단) 또는 Airflow(복잡한 의존성/추적)
+• 모니터링/알림: 모델 성능 지표(예: AUC 하락) 알림 트리거
+
+
+24) 모델 재학습/드리프트 감지
+• 자동 재학습 트리거: 일정 기간(예: 주간) 또는 성능 하락(예: AUC 감소 10%) 시 재학습
+• 데이터 드리프트: KSDS/Population Stability Index(PSI), 분포 변화 모니터링
+• 레거시 모델 보존: 매 버전 모델 저장(버전명+날짜)
+
+
+25) 예시: 하루 실행 흐름(요약)
+1. python orchestrator.py --tickers ... --mode run_daily
+2. fetcher -> cleaner -> features -> labels -> save processed
+3. load latest model (or retrain weekly)
+4. inference (today) → produce per_ticker JSON
+5. ensemble/meta → best3/top buckets
+6. backtest quick-check → performance metrics
+7. build INPUT_DATA (summary + per_ticker) → call Gemini → validate JSON → create final Markdown+PDF
+8. save outputs/reports/report_YYYY-MM-DD.* and upload to GoogleDrive + send Telegram alert
+
+
+26) 핵심 주의사항 (요약)
+• 데이터 누수 금지: 라벨링·데이터 분할에서 lookahead 절대 금지
+• API rate/Cost 관리: yfinance limit, Gemini token cost 주의
+• 재현성: 모델/스케일러/데이터 버전화 필수
+• 검증 루틴: 모델 성능·백테스트 반영(거래비용 포함) 필수
+• 보안: API 키/서비스 계정 안전 관리
+
+
+27) 추가 권장 옵션 (선택적)
+• DB 저장: SQLite → Postgres로 전환해 쿼리 기반 리포트 제공
+• 시각화 대시보드: Streamlit/Plotly Dash로 실시간 대시보드
+• 모델 자동 튜닝: Optuna 연동
+• 컨테이너 스케일링: Kubernetes CronJob + Autoscaling
+
+
+마무리 — 다음 단계 제안
+원하시면 이 설계를 기준으로 각 모듈별 템플릿 파일(.py) 을 차례로 생성해드릴게요. 우선순위 추천:
+1. fetcher.py + cleaner.py + features.py (데이터 파이프라인)
+2. dataset.py + models/train_ml.py + inference.py (모델 파이프라인)
+3. ensemble.py + backtest.py (결합 + 평가)
+4. reporter.py + gemini_client.py + gdrive.py + notifier.py (보고서/배포/알림)
+5. orchestrator.py + Dockerfile + cron/Airflow 설정 (운영)
+원하시면 1번부터 차례로 코드 템플릿(실행 가능한 스크립트) 파일들을 생성해 드리겠습니다. 어느 모듈부터 만들어 드릴까요?
+단일 스크립트(project.py 같은 파일)로 모듈화된 기능을 전부 담되 실행은 한 파일에서 하도록 설계한 통합형 아키텍처를 상세히 정리해드립니다.각 단계에 권장 함수 시그니처, 입/출력 형식, 권장 파일명/폴더, 주의사항을 모두 포함했습니다. 이 문서를 그대로 보고 하나의 project.py에 함수들을 차례로 붙이면 실행 가능한 통합형 자동화 파이프라인이 됩니다.
+
+설계 목표:
+• 단일 실행 파일 (project.py)로 운영 (환경은 .env)
+• 내부는 기능별 함수로 모듈화하여 가독성·유지보수성 확보
+• 중간 산출물(원시/가공/모델/예측/리포트)은 날짜별 폴더에 자동 저장
+• 옵션: 단계별로 건너뛰기/재실행 가능 (--stage 또는 체크포인트)
+
+
+1. 프로젝트 구조(단일 스크립트 + 데이터/모델 폴더)
+project_root/
+├─ .env                           # API 키, 경로, 파라미터
+├─ project.py                     # 통합 스크립트 (실행 파일)
+├─ data/
+│   ├─ raw/                       # raw OHLCV CSV/Parquet
+│   ├─ processed/                 # indicators 포함 parquet
+│   ├─ macro/                      # 거시데이터
+│   ├─ news/                       # 뉴스 요약 JSON
+│   └─ datasets/                   # 학습용 병합 데이터
+├─ models/
+│   ├─ ml/                        # LightGBM/GBM model files
+│   └─ dl/                        # 딥러닝 checkpoints (옵션)
+├─ outputs/
+│   ├─ reports/                   # final_md/json/pdf
+│   ├─ inference/                 # per-ticker inference json
+│   └─ backtest/                  # backtest results
+└─ logs/
+    └─ run_YYYYMMDD_HHMMSS.log
+
+.env 파일 예 (절대 Git에 올리지 마세요):
+GEMINI_API_KEY=xxx
+GOOGLE_SERVICE_ACCOUNT_JSON=/path/to/sa.json
+TELEGRAM_TOKEN=xxx
+TELEGRAM_CHAT_ID=xxx
+DATA_ROOT=./data
+OUTPUT_ROOT=./outputs
+YF_CACHE_DIR=./yf_cache
+
+
+
+2. 실행 방식 (한 줄 요약)
+python project.py --tickers 005930.KS 000660.KS --mode run_daily --start-stage fetch
+옵션 예: --mode run_daily|backtest|train_only, --start-stage fetch|features|train|inference|report, --force 등.
+
+
+3. 전체 파이프라인 단계별 상세 (각 단계: 함수 시그니처, I/O, 파일명 예시, 주의사항)
+
+
+3.1 Fetch — fetch_price_history
+역할: 종목 리스트로부터 OHLCV(기간 지정) 수집 후 로컬 저장(캐시)함수 시그니처
+def fetch_price_history(tickers: List[str], period: str="3y", interval: str="1d", data_root: str="./data") -> Dict[str, pd.DataFrame]
+
+
+입력: tickers list, period (e.g., "3y"), interval ("1d")출력: dict of DataFrame {ticker: df}파일 저장:data/raw/{ticker}_{date_from}_{date_to}.parquet (또는 {ticker}.parquet 최신화)주의사항:
+• 
+• auto_adjust 사용 권장(스플릿/배당 보정).
+• API rate limit → 재시도(backoff) 구현.
+• 빈 데이터/거래정지 종목은 경고 및 스킵.
+
+
+3.2 Macro & News fetch — fetch_macro, fetch_news
+역할: 거시지표(USD/KRW, WTI, 10Y/2Y, VIX 등)와 종목/시장 뉴스 수집 및 요약/감성점수시그니처
+def fetch_macro(start: date, end: date, save_path: str="./data/macro/macro_{date}.parquet") -> pd.DataFrame
+def fetch_news_and_analyze(ticker: str, days: int=7, save_path: str="./data/news/{ticker}_{date}.json") -> Dict
+
+
+입/출력: macro DataFrame, news summary JSON {headline, date, sentiment_score, summary}주의사항:
+• 
+• 뉴스 소스의 TOS 준수. LLM 호출 비용 고려.
+• 감성 모델은 offline (vader/transformer) 또는 Gemini로 요약(토큰비용 고려).
+
+
+3.3 Clean — clean_price_df
+역할: 결측/중복 제거, 거래정지 표기, 공휴일 정리, 인덱스 정렬시그니처
+def clean_price_df(df: pd.DataFrame, trading_calendar: Optional[List[date]]=None) -> pd.DataFrame
+
+
+입/출력: DataFrame → cleaned DataFrame파일 저장:data/processed/{ticker}_cleaned.parquet주의사항:
+• 
+• 결측 처리 방식(앞 채움/제거)을 로그로 남김.
+• 스플릿/배당 이미 반영됐는지 확인(auto_adjust).
+
+
+3.4 Feature engineering — build_features
+역할: 이동평균(5,10,20,30,60,120,240), RSI14, OBV, Envelope, MACD, Bollinger pos, ATR, RV 등 생성시그니처
+def build_features(df: pd.DataFrame) -> pd.DataFrame
+
+
+권장 컬럼 명:MA5, MA10, MA20, MA30, MA60, MA120, MA240, RSI14, MACD, MACD_sig, MACD_hist, OBV, OBV_z, Envelope_up, Envelope_lo, BB_pos, ATR14, RV_5, RV_22, MA_gap_20파일 저장:data/processed/{ticker}_features_{date}.parquet주의사항:
+• 
+• 롤링 연산으로 앞부분 NaN 발생 → 이후 dropna() 정책 결정 필요.
+• 지표 계산은 범용 함수로 만들고 재사용.
+
+
+3.5 Labeling — make_labels
+역할: 트리플-배리어 또는 horizon 기반 라벨 생성 (label_up, label_spike, target_ret)시그니처
+def make_labels(df: pd.DataFrame, horizon: int=5, spike_thr: float=0.08) -> pd.DataFrame
+
+
+출력 컬럼:target_ret_h, label_up_h, label_spike_h, max_forward_return_h파일 저장:data/datasets/{ticker}_labeled_{horizon}d.parquet주의사항:
+• 
+• 데이터 누수 주의: forward 계산은 절대 train data에 누출되지 않도록 보관/구분.
+• 트리플-배리어 구현 시 시간 배리어 처리(hold_max_days).
+
+
+3.6 Volatility/GARCH — estimate_next_sigma
+역할: arch 패키지로 GARCH(1,1) 학습 → 다음일 σ 예측. 없으면 rolling std fallback시그니처
+def estimate_next_sigma(returns: pd.Series, use_arch: bool=True) -> float
+
+
+출력: float sigma (daily)파일 저장(선택):data/processed/{ticker}_sigma_{date}.json주의사항:
+• 
+• arch 미설치 시 fallback 사용.
+• σ 단위(일별 vs 연율) 표준화 필요(문서화).
+
+
+3.7 Dataset build & scaling — build_dataset
+역할: features + labels 결합 → train/val/test split (TimeSeriesSplit 또는 PurgedKFold) → 스케일러 저장시그니처
+def build_dataset(df: pd.DataFrame, feature_cols: List[str], label_col: str, save_path: str) -> Tuple[X_tr, y_tr, X_val, y_val, X_te, y_te]
+
+
+파일 저장:data/datasets/{ticker}_dataset_{date}.parquet, data/datasets/{ticker}_scaler.pkl주의사항:
+• 
+• PurgedKFold + Embargo 적용 권장.
+• Scaler는 train-only로 fit → val/test transform.
+
+
+3.8 Train ML models — train_models
+역할: LightGBM(분류), LightGBM or GBM quantile(회귀), 저장시그니처
+def train_models(X_tr, y_tr, r_tr, X_val, y_val, save_dir: str) -> Dict[str, str]
+# returns dict of model paths: {'clf':path, 'q05':pkl,'q50':pkl,'q95':pkl}
+
+
+모델 파일 예시:
+• models/ml/{ticker}_clf_v1.txt (LightGBM)
+• models/ml/{ticker}_q05_v1.pkl, _q50_v1.pkl, _q95_v1.pkl주의사항:
+• 
+• early_stopping, feature importance 저장.
+• 모델 버전명(날짜/버전) 붙이기.
+
+
+3.9 (옵션) Train DL models — train_deep_models
+역할: TFT/LSTM/N-BEATS 학습(멀티호라이즌), GPU 권장시그니처
+def train_deep_models(train_ds, val_ds, config: Dict) -> str
+# returns checkpoint path
+
+
+출력 파일:models/dl/{ticker}_tft_{ver}.pth주의사항:
+• 
+• 데이터 전처리(encoder/decoder windows) 복잡 → 별도 테스트 권장.
+• GPU/랜덤시드 관리.
+
+
+3.10 Inference (today) — infer_for_today
+역할: 저장된 모델 불러와 오늘의 행으로 예측 → prob_up, q05/q50/q95 산출 → sigma 계산 → meta_score시그니처
+def infer_for_today(latest_row: pd.Series, model_paths: Dict[str,str], sigma: float) -> Dict
+# returns {'prob_up':..., 'q05':..., 'q50':..., 'q95':..., 'sigma':..., 'meta_score':..., 'bucket':...}
+
+
+파일 저장:outputs/inference/{date}/{ticker}_inference.json주의사항:
+• 
+• 입력 feature 순서/스케일러 동일성 확인.
+• 모델 버전 표기.
+
+
+3.11 Meta score & Bucket classification — compute_meta_and_bucket
+역할: prob_up, q50, sigma, obv_trend, sentiment 등으로 메타스코어 산출 및 태그(급등예상/세력매집/일반)시그니처
+def compute_meta_and_bucket(pred: Dict, obv_slope: float, sigma_slope: float, sentiment: float) -> Tuple[float, str]
+
+
+버킷판정 로직 예시:
+• 급등: q95 >= 0.08 and prob_up >= 0.6
+• 세력매집: obv_slope > 0 and sigma_slope < 0 and foreign_flow_5d > threshold주의사항: 가중치는 하이퍼파라미터 → 백테스트로 튜닝.
+
+
+3.12 Backtest — backtest_strategy
+
+역할: 예측 기반 신호 → 시뮬레이션(거래수수료, 슬리피지 포함) → 성과지표 산출시그니처
+def backtest_strategy(price_df: pd.DataFrame, signals: pd.DataFrame, fee_bp: float=0.0005, slippage: float=0.0005) -> Dict
+
+
+출력: metrics dict + trades csv 저장: outputs/backtest/{strategy_name}_{date_range}.csv주의사항:
+• 
+• 실행가격(다음 캔들 시가/종가) 가정 명시.
+• 거래비용 민감도 분석 권장.
+
+
+3.13 LLM Report (Gemini) — generate_report_with_gemini
+역할: INPUT_DATA(요약된 features+predictions+macro+news)를 Gemini에 보내 스키마(JSON) 리포트 수신 → 검증 → 저장(MD/JSON/PDF)시그니처
+def generate_report_with_gemini(input_data: Dict, schema: Dict, api_key: str, save_dir: str) -> Dict
+# returns report_json
+
+
+입력 크기 주의: raw 3년 데이터는 보내지 말고 요약(최근 N행 + 주요 지표)만 전달파일 저장:
+• 
+• outputs/reports/report_{date}.json
+• outputs/reports/report_{date}.md (converted from JSON)
+• optional outputs/reports/report_{date}.pdf (pandoc/weasyprint)주의사항:
+• 
+• 응답이 JSON 형식인지 검증(try/except, jsonschema).
+• LLM 비용(토큰) 관리, 재시도 및 rate-limit 대응.
+
+
+3.14 Save to Drive & Notify — upload_and_notify
+역할: Google Drive 폴더 생성(날짜별) → 파일 업로드 → 구글시트 업데이트 → Telegram/Slack 알림 전송시그니처
+def upload_and_notify(files: List[str], folder_name: str, gdrive_credentials: str, telegram_cfg: Dict) -> None
+
+
+주의사항: 서비스 계정 권한, API quota, 파일 overwrite 정책 명확화.
+
+
+3.15 Logging & Checkpointing
+역할: 각 단계 성공/실패 로그 기록 및 체크포인트 파일 생성(예: outputs/.stage_fetch.ok)함수:log(msg, level='INFO'), write_checkpoint(stage)파일:logs/run_{date}.log & outputs/checkpoints/{date}_stages.json
+
+
+4. 실행 예시(플로우) — project.py 내부 orchestrator
+
+(간단 의사코드)
+def orchestrator(tickers, mode='run_daily', start_stage='fetch'):
+    # 1. fetch raw (if not exists)
+    raw = fetch_price_history(tickers)
+    save raw
+    # 2. fetch macro/news
+    macro = fetch_macro(...)
+    news = {t: fetch_news_and_analyze(t) for t in tickers}
+    # 3. clean & features
+    for t, df in raw.items():
+        dfc = clean_price_df(df)
+        dff = build_features(dfc)
+        save processed
+    # 4. labels & dataset
+    ds = build_dataset(dff, features, label)
+    # 5. train models (or load)
+    model_paths = train_models(X_tr,...)
+    # 6. estimate sigma
+    sigma = estimate_next_sigma(dff['Return_1d'])
+    # 7. inference
+    pred = infer_for_today(latest_row, model_paths, sigma)
+    # 8. meta & bucket
+    ms, bucket = compute_meta_and_bucket(pred, obv_slope, sigma_slope, sentiment)
+    # 9. backtest quick-check
+    metrics = backtest_strategy(...)
+    # 10. gemini report
+    report_json = generate_report_with_gemini(input_data, schema, GEMINI_API_KEY, save_dir)
+    # 11. upload & notify
+    upload_and_notify([report_json_path, md_path], folder_name, gdrive_credentials, telegram_cfg)
+
+
+
+5. 파일 네이밍 규칙 (권장)
+• Raw: data/raw/{ticker}_{start}_{end}.parquet
+• Cleaned/features: data/processed/{ticker}_features_{date}.parquet
+• Dataset: data/datasets/{ticker}_dataset_{horizon}d.parquet
+• Model: models/ml/{ticker}_clf_v{v}.txt / models/ml/{ticker}_q50_v{v}.pkl
+• Inference: outputs/inference/{date}/{ticker}_infer.json
+• Report: outputs/reports/report_{date}.json/.md/.pdf
+• Log: logs/run_{date_time}.log
+
+
+6. 운영/배포 팁 (한 문장씩)
+• 테스트 먼저: 한 두 종목으로 전체 파이프라인 dry-run.
+• Checkpoint: 각 단계 완료 시 체크포인트 파일 생성 → 실패 시 재시작 가능.
+• 모델 버전: 모델 파일명에 vYYYYMMDD 포함.
+• Costs: Gemini 호출량·토큰 비용 모니터링.
+• 보안: API 키는 .env, 서비스 계정은 안전 위치.
+• 스케줄: cron(서버), GitHub Actions(테스트), Airflow(복잡 워크플로우) 고려.
+
+
+7. 권장 라이브러리 & 설치 (requirements)
+pandas numpy yfinance scikit-learn lightgbm joblib arch jsonschema requests python-dotenv gspread google-api-python-client python-telegram-bot
+# optional: torch pytorch-lightning pytorch-forecasting
+
+
+
+8. 샘플 명령과 자동화
+• 로컬 실행(전일 데이터):python project.py --tickers 005930.KS 000660.KS --mode run_daily
+• 
+• crontab 예(매일 07:50 KST):50 22 * * * cd /path/project && /usr/bin/python3 project.py --tickers-file tickers.txt --mode run_daily >> logs/cron.log 2>&1(서버는 UTC 기준 → KST 변환 주의)
+
+
+마무리: 다음 단계 제안
+
+원하시면 지금 이 설계를 바탕으로 **실제 project.py 통합 스크립트 템플릿(초기 버전)**을 만들어 드리겠습니다.템플릿에는: .env 로드, 단계별 함수(비어있는 바디 + TODO 주석), 샘플 구현(fetch→features→train→infer→report) 및 기본 저장 동작이 포함됩니다.
+어떤 걸 먼저 만들어 드릴까요?
+1. 바로 project.py 템플릿 전체 파일 생성 (권장)
+2. 또는 먼저 .env 예시 + 실행 스크립트( crontab / systemd ) 작성
+3. 아니면 특정 단계(예: features + labeling + dataset)부터 코드 구현
+어떤 걸로 진행할까요?

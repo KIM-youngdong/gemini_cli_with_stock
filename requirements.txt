@@ -1,0 +1,14 @@
+python-dotenv
+yfinance
+pandas
+gspread
+requests
+beautifulsoup4
+finance-datareader
+numpy
+scikit-learn
+lightgbm
+google-generativeai
+arch
+google-auth-oauthlib
+google-api-python-client
